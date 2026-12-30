@@ -11,7 +11,7 @@ from ...requests.login_lock import browser_login, raise_if_closed
 
 from ..base_provider import AsyncGeneratorProvider, ProviderModelMixin
 from ...typing import AsyncResult, Messages
-from ...errors import MissingAuthError
+from ...errors import MissingAuthError, ProviderNotWorkingError
 from ...providers.response import *
 from ...image import is_accepted_format
 from ..helper import get_last_user_message
@@ -44,6 +44,70 @@ def extract_bucket_items(messages: Messages) -> list[dict[str, Any]]:
     return bucket_items
 
 
+SIGNALR_RS = "\x1e"
+
+# Message types that carry no response content
+_SKIPPED_MESSAGE_TYPES = {
+    "Progress", "HintInvocation", "ReferencesListComplete", "Suggestion",
+    "SearchQuery", "GeneratedCode", "TaskComplete", "Disengaged",
+    "NetworkInfo", "TypingIndicator",
+}
+
+_VERIFICATION_PHRASES = (
+    "verify you are human",
+    "verification required",
+    "human verification",
+    "complete the security check",
+    "подтвердите, что вы человек",
+    "требуется проверка",
+)
+
+_MODE_TESTIDS = {
+    "auto": "gptSubMenuModelTrigger-Magic",
+    "copilot": "gptSubMenuModelTrigger-Magic",
+    "smart": "gptSubMenuModelTrigger-Magic",
+    "quick response": "gptSubMenuModelTrigger-Chat",
+    "quick": "gptSubMenuModelTrigger-Chat",
+    "think deeper": "gptSubMenuModelTrigger-Reasoning",
+}
+
+_MODE_TEXT_FALLBACKS = {
+    "think deeper": ("think deeper", "глубок", "подробн"),
+    "quick response": ("quick response", "быстр"),
+    "study": ("study", "learn", "обуч", "изуч"),
+    "smart": ("smart", "auto", "авто"),
+    "copilot": ("auto", "авто"),
+    "auto": ("auto", "авто"),
+}
+
+
+def _decode_signalr_frames(payload: str) -> tuple[list[Any], bool]:
+    """Decode one or more SignalR JSON frames (``\\x1e``-delimited or concatenated)."""
+    decoded: list[Any] = []
+    looks_like_json = SIGNALR_RS in payload
+    decoder = json.JSONDecoder()
+    for segment in payload.split(SIGNALR_RS):
+        text = segment.strip()
+        if not text:
+            continue
+        if text[0] in ("{", "["):
+            looks_like_json = True
+        pos = 0
+        length = len(text)
+        while pos < length:
+            while pos < length and text[pos].isspace():
+                pos += 1
+            if pos >= length:
+                break
+            try:
+                obj, next_pos = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                return decoded, looks_like_json
+            decoded.append(obj)
+            pos = next_pos
+    return decoded, looks_like_json
+
+
 def iter_stream_events(payload: str, allow_plain_text: bool = False) -> Iterator[Any]:
     """Normalize websocket frames into legacy stream events.
 
@@ -52,21 +116,21 @@ def iter_stream_events(payload: str, allow_plain_text: bool = False) -> Iterator
     office web client speaks SignalR: ``{"type": 1, "target": "update",
     "arguments": [...]}`` invocation frames carry cumulative message
     snapshots and ``writeAtCursor`` deltas, a ``{"type": 2}`` frame ends
-    the turn.
+    the turn, and frames are delimited by ASCII Record Separator ``\\x1e``.
     """
-    try:
-        msg = json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
-        if allow_plain_text and isinstance(payload, str) and payload:
-            yield {"event": "appendText", "text": payload}
+    if not isinstance(payload, str) or not payload.strip():
         return
-    yield from _normalize_stream_message(msg)
-
-# Message types that carry no response content
-_SKIPPED_MESSAGE_TYPES = {
-    "Progress", "HintInvocation", "ReferencesListComplete", "Suggestion",
-    "SearchQuery", "GeneratedCode", "TaskComplete", "Disengaged",
-}
+    frames, looks_like_json = _decode_signalr_frames(payload)
+    if frames:
+        for msg in frames:
+            if msg == {} or (isinstance(msg, dict) and msg.get("type") in (3, 6, 7)):
+                continue
+            for ev in _normalize_stream_message(msg):
+                if isinstance(ev, dict) and "event" in ev:
+                    yield ev
+        return
+    if not looks_like_json and allow_plain_text:
+        yield {"event": "appendText", "text": payload}
 
 def _adaptive_card_text(message: dict[str, Any]) -> str:
     """Extract the visible text from a bot message's adaptive cards."""
@@ -109,8 +173,13 @@ def _normalize_stream_message(msg: Any) -> Iterator[Any]:
                 yield {"event": "error", **result}
             else:
                 yield {"event": "done"}
-        elif msg.get("type") in (3, 6):
-            pass  # SignalR close/ping — handled by the browser itself
+        elif msg.get("type") in (3, 6, 7):
+            pass  # SignalR close/ping/ack — handled by the browser itself
+        elif msg.get("type") == 5:
+            if msg.get("error"):
+                yield {"event": "error", "error": msg["error"]}
+        elif msg == {}:
+            pass  # SignalR handshake frame
         elif msg.get("author") == "user":
             pass  # Never echo the user's own message
         elif msg.get("messageType") in _SKIPPED_MESSAGE_TYPES:
@@ -183,7 +252,7 @@ class _CopilotBrowser(AsyncGeneratorProvider, ProviderModelMixin):
     # 2026-12-11 and no replacement model is confirmed for the
     # consumer surface, so the mode is advertised as plain "Smart"
     # and dead/current GPT names resolve to it.
-    models = [default_model, "Think Deeper", "Smart", "Study"]
+    models = [default_model, "Quick Response", "Think Deeper", "Smart", "Study"]
     model_aliases = {
         "o1": "Think Deeper",
         "o3": "Think Deeper",
@@ -193,8 +262,120 @@ class _CopilotBrowser(AsyncGeneratorProvider, ProviderModelMixin):
         "gpt-5": "Smart",
         "gpt-6.2-sol": "Smart",
         "Smart (GPT-5)": "Smart",
+        "quick": "Quick Response",
         "study": "Study",
     }
+
+    @classmethod
+    async def _detect_verification_overlay(cls, session: CDPSession) -> Optional[str]:
+        """Return the matched verification phrase if a human-check dialog is open."""
+        phrases_json = json.dumps(list(_VERIFICATION_PHRASES))
+        check_js = f"""
+(() => {{
+    const phrases = {phrases_json};
+    const bodyText = (document.body?.innerText || '').toLowerCase();
+    return phrases.find(p => bodyText.includes(p)) || null;
+}})()
+"""
+        try:
+            matched = await session.evaluate_js(check_js)
+        except Exception:
+            return None
+        return matched if isinstance(matched, str) and matched else None
+
+    @classmethod
+    async def _select_mode(cls, session: CDPSession, model: str) -> bool:
+        """Select the requested Copilot mode in the ``Auto`` menu when available."""
+        resolved = str(cls.model_aliases.get(model, model) or "").strip().lower()
+        if not resolved or resolved in ("copilot", "auto"):
+            return False
+        target_testid = _MODE_TESTIDS.get(resolved)
+        text_hints = _MODE_TEXT_FALLBACKS.get(resolved, (resolved,))
+        open_menu_js = """
+(() => {
+    const btn = Array.from(document.querySelectorAll('button[aria-haspopup="menu"]')).find(b => {
+        const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+        return aria.includes('model selector')
+            || aria.includes('mode selector')
+            || aria.includes('селектор модели')
+            || aria.includes('modellauswahl');
+    });
+    if (!btn) return null;
+    const rect = btn.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    return {
+        text: (btn.innerText || btn.textContent || '').trim(),
+        x: Math.round(rect.left + rect.width / 2),
+        y: Math.round(rect.top + rect.height / 2),
+    };
+})()
+"""
+        try:
+            trigger = await session.evaluate_js(open_menu_js)
+        except Exception:
+            return False
+        if not isinstance(trigger, dict):
+            return False
+        current = str(trigger.get("text") or "").lower()
+        if resolved == "think deeper" and any(h in current for h in ("think deeper", "глубок")):
+            return True
+        if resolved in ("quick response", "quick") and any(h in current for h in ("quick", "быстр")):
+            return True
+        tx, ty = int(trigger["x"]), int(trigger["y"])
+        await session.call("Input.dispatchMouseEvent", type="mouseMoved", x=tx, y=ty)
+        await session.call("Input.dispatchMouseEvent", type="mousePressed", x=tx, y=ty, button="left", clickCount=1)
+        await session.call("Input.dispatchMouseEvent", type="mouseReleased", x=tx, y=ty, button="left", clickCount=1)
+        select_item_js = f"""
+(() => {{
+    const targetTestId = {json.dumps(target_testid)};
+    const hints = {json.dumps(list(text_hints))};
+    const items = Array.from(
+        document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')
+    );
+    let match = targetTestId
+        ? items.find(el => el.getAttribute('data-testid') === targetTestId)
+        : null;
+    if (!match) {{
+        match = items.find(el => {{
+            const txt = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+            return hints.some(h => txt.includes(h));
+        }});
+    }}
+    if (!match) return null;
+    const rect = match.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    return {{
+        checked: match.getAttribute('aria-checked') === 'true',
+        x: Math.round(rect.left + rect.width / 2),
+        y: Math.round(rect.top + rect.height / 2),
+    }};
+}})()
+"""
+        choice = None
+        for _ in range(10):
+            await asyncio.sleep(0.2)
+            try:
+                choice = await session.evaluate_js(select_item_js)
+            except Exception:
+                return False
+            if isinstance(choice, dict):
+                break
+        if not isinstance(choice, dict):
+            esc = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27}
+            await session.call("Input.dispatchKeyEvent", type="keyDown", **esc)
+            await session.call("Input.dispatchKeyEvent", type="keyUp", **esc)
+            return False
+        if not choice.get("checked"):
+            cx, cy = int(choice["x"]), int(choice["y"])
+            await session.call("Input.dispatchMouseEvent", type="mouseMoved", x=cx, y=cy)
+            await session.call("Input.dispatchMouseEvent", type="mousePressed", x=cx, y=cy, button="left", clickCount=1)
+            await session.call("Input.dispatchMouseEvent", type="mouseReleased", x=cx, y=cy, button="left", clickCount=1)
+            await asyncio.sleep(0.25)
+        else:
+            esc = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27}
+            await session.call("Input.dispatchKeyEvent", type="keyDown", **esc)
+            await session.call("Input.dispatchKeyEvent", type="keyUp", **esc)
+        return True
 
     # Prefix of a consumer-chat websocket to track exclusively. Without one,
     # only the M365 Chathub socket is pinned and other frames pass through.
@@ -254,6 +435,15 @@ class _CopilotBrowser(AsyncGeneratorProvider, ProviderModelMixin):
                 await asyncio.sleep(0.5)
             if not has_input:
                 raise MissingAuthError("Copilot: No prompt input found on page")
+
+            if await cls._detect_verification_overlay(session):
+                raise ProviderNotWorkingError(
+                    "Copilot: manual human verification is required in the open browser window. "
+                    "Complete it manually and send your message again."
+                )
+
+            if model:
+                await cls._select_mode(session, model)
 
             await session.insert_text_and_submit(prompt)
 
