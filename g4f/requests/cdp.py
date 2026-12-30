@@ -2559,138 +2559,242 @@ return clickedTexts.join(', ');
         ))
 
     async def insert_text_and_submit(self, text: str = "") -> bool:
-        """Insert text into the appropriate input field and submit it."""
+        """Insert text into the active input field and submit it safely."""
 
-        js_code = """
-// Get the current URL's search parameters
-const params = new URLSearchParams(window.location.search || document.location.hash.substring(1));
-"""
-        if text:
-            js_code += f"""
-const searchQuery = {json.dumps(text)};"""
-        else:
-            js_code += """
-const searchQuery = params.get('q');"""
+        query = text
+        if not query:
+            try:
+                query = await self.evaluate_js(
+                    "new URLSearchParams(window.location.search || document.location.hash.substring(1)).get('q') || ''"
+                ) or ""
+            except Exception:
+                query = ""
 
-        js_code += """
-// Enable Google AI Mode if the URL has the ai-mode parameter
-let googleAiModeButton = null;
-function enableGoogleAiMode() {
-    // Enable Google AI Mode if the URL has the ai-mode parameter
-    const aiMode = params.has('ai-mode');
-    if (aiMode) {
-        googleAiModeButton = Array.from(document.querySelectorAll("a, button")).filter(a => {
-            return a.textContent.endsWith("KI‑Modus") || a.textContent.endsWith("AI Mode");
-        }).pop();
-        googleAiModeButton ? googleAiModeButton.click() : null;
-        setTimeout(() => {
-            googleAiModeButton ? googleAiModeButton.click() : null;
-        }, 1000);
-        return !!googleAiModeButton;
-    }
-    return false;
-}
-enableGoogleAiMode();
-
-// Find the textarea
-const fieldSelectors = [
-    'textarea[name="prompt"]',
-    '[class^="MessageInput__TextArea--"]',
-    '[placeholder="Type a message..."]',
-    '#chat-input', // # z.ai
-    '[contenteditable="true"]',
-    '[placeholder="Message DeepSeek"]',
-    '.message-input-textarea',
-    '[placeholder="Ask anything…"]', // arena.ai
-    '[placeholder="Ask Meta AI..."]', // meta.ai
-    '[placeholder="Ask anything..."]', // cloudflare
-    '[data-testid="textbox"]', // Flux HF
-    '[contenteditable="true"]', // copilot.microsoft.com
-];
-// Handle special cases for specific sites (like DeepSeek, Gemini, etc.)
-(function() {
-    if (!searchQuery) return;
-
-    const editor = document.querySelector(fieldSelectors.join(', '));
-    if (!editor) return;
-
-    // Focus the element first (some frameworks require this)
-    editor.focus();
-
-    // Use the document.execCommand approach
-    // This simulates real user typing and is the most likely way to trigger framework state
-    document.execCommand('selectAll', false, null);
-    document.execCommand('insertText', false, searchQuery);
-
-    // If that fails, force React/Vue state update
-    // This triggers the underlying setter that frameworks use
-    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-        window.HTMLElement.prototype, 
-        'innerText'
-    ).set;
-
-    nativeInputValueSetter.call(editor, searchQuery);
-    
-    // Dispatch events to notify the framework
-    editor.dispatchEvent(new Event('keyup', { bubbles: true }));
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
-    editor.dispatchEvent(new Event('change', { bubbles: true }));
-})();
-
-
-// Click the send / submit button if it exists
-const sendButtonSelectors = [
-    '[data-send-label="Send message"]',
-    '[class^="MessageInput__Submit--"]',
-    '.send-button-container',
-    '.send-button',
-    '#send-message-button', // z.ai
-    '[data-testid="chat-submit"]', // grok.com
-    '[aria-label="Send"]', // meta.ai
-    '#send-message-button', // z.ai
-    '[aria-label="Send message"]', // arena.ai / gemini.google.com
-    '[aria-label="Nachricht senden"]', // gemini.google.com
-    '[aria-label="Senden"]', // copilot.microsoft.com
-];
-const sendButton = document.querySelector(sendButtonSelectors.join(', '));
-setTimeout(() => {
-    // Search for new send button (copilot.microsoft.com)
-    const sendButton = document.querySelector(sendButtonSelectors.join(', '));
-    if (sendButton) {
-        sendButton.click();
-        setTimeout(() => {
-            sendButton.click();
-        }, 1000);
-    }
-}, 2000);
-
-// Click the send button on gemini.google.com
-const geminiSendButton = document.querySelector(`.send-button`);
-if (geminiSendButton) {   
-    setTimeout(() => {
-        geminiSendButton.dispatchEvent(new Event('click', {bubbles: true}));
-    }, 1000);
-}
-
-// Click the send button on chat.deepseek.com
-const deepseekSendButton = document.querySelector('[style="width: fit-content;"] [role="button"]');
-if (deepseekSendButton) {
-    deepseekSendButton.click();
-}
-
-// Return the text content of the first found send button for logging/debugging
-return (
-    sendButton || geminiSendButton || deepseekSendButton || googleAiModeButton
-)?.textContent.trim();
-"""
+        # Enable Google AI Mode if the URL has the ai-mode parameter
         try:
-            text = await self.wrapped_js(js_code)
-            if text and isinstance(text, str):
-                debug.log(f"Clicked button with text: {text}")
+            await self.evaluate_js("""
+(() => {
+    const params = new URLSearchParams(window.location.search || document.location.hash.substring(1));
+    if (!params.has('ai-mode')) return false;
+    const btn = Array.from(document.querySelectorAll("a, button")).filter(a =>
+        a.textContent.endsWith("KI‑Modus") || a.textContent.endsWith("AI Mode")
+    ).pop();
+    if (!btn) return false;
+    btn.click();
+    setTimeout(() => btn.click(), 1000);
+    return true;
+})()
+""")
+        except Exception:
+            pass
+
+        if not query:
+            return False
+
+        # Bring tab to front so Chrome moves focus out of the address bar.
+        try:
+            await self.call("Page.bringToFront")
+        except Exception:
+            pass
+
+        # Locate a visible composer (includes bare textarea fallback).
+        locate_js = """
+(() => {
+    const fieldSelectors = [
+        'textarea[name="prompt"]',
+        '[class^="MessageInput__TextArea--"]',
+        '[placeholder="Type a message..."]',
+        '#chat-input',
+        '[placeholder="Message DeepSeek"]',
+        '.message-input-textarea',
+        '[placeholder="Ask anything…"]',
+        '[placeholder="Ask Meta AI..."]',
+        '[placeholder="Ask anything..."]',
+        '[data-testid="textbox"]',
+        'textarea',
+        '[contenteditable="true"]',
+    ];
+    const candidates = Array.from(
+        document.querySelectorAll(fieldSelectors.join(', '))
+    ).filter(el => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    });
+    const el = candidates[candidates.length - 1] || document.querySelector(fieldSelectors.join(', '));
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const rect = el.getBoundingClientRect();
+    return {
+        tag: el.tagName.toLowerCase(),
+        isContentEditable: !!el.isContentEditable,
+        x: Math.round(rect.left + Math.min(Math.max(rect.width * 0.5, 10), rect.width - 10)),
+        y: Math.round(rect.top + Math.min(Math.max(rect.height * 0.5, 10), rect.height - 10)),
+    };
+})()
+"""
+        target = await self.evaluate_js(locate_js)
+        if not isinstance(target, dict):
+            return False
+
+        # Refuse to click through a covering modal/overlay.
+        cx, cy = int(target["x"]), int(target["y"])
+        top_info = await self.evaluate_js(f"""
+(() => {{
+    const topEl = document.elementFromPoint({cx}, {cy});
+    if (!topEl) return {{ blocked: false }};
+    const isEditable = topEl.matches('textarea, input, [contenteditable="true"]')
+        || !!topEl.closest('textarea, [contenteditable="true"]');
+    return {{ blocked: !isEditable }};
+}})()
+""")
+        if isinstance(top_info, dict) and top_info.get("blocked"):
+            debug.log("CDP: composer is obscured by an overlay/modal; skipping submit")
+            return False
+
+        try:
+            await self.call("Input.dispatchMouseEvent", type="mousePressed", x=cx, y=cy, button="left", clickCount=1)
+            await self.call("Input.dispatchMouseEvent", type="mouseReleased", x=cx, y=cy, button="left", clickCount=1)
+            await asyncio.sleep(0.08)
+        except Exception:
+            pass
+
+        has_focus = bool(await self.evaluate_js("""
+(() => {
+    const active = document.activeElement;
+    return !!(active && (active.isContentEditable || active.tagName === 'TEXTAREA' || active.tagName === 'INPUT'));
+})()
+"""))
+        if not has_focus:
+            return False
+
+        inserted = False
+        if target.get("tag") in ("textarea", "input"):
+            inserted = bool(await self.evaluate_js(f"""
+(() => {{
+    const el = document.activeElement;
+    if (!el) return false;
+    const proto = el.tagName.toLowerCase() === 'textarea'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (!setter) return false;
+    setter.call(el, {json.dumps(query)});
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {json.dumps(query)} }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    return el.value.length > 0;
+}})()
+"""))
+        else:
+            try:
+                await self.call("Input.insertText", text=query)
+                inserted = True
+            except Exception:
+                inserted = bool(await self.evaluate_js(f"""
+(() => {{
+    const el = document.activeElement;
+    if (!el || !el.isContentEditable) return false;
+    el.focus();
+    document.execCommand('selectAll', false, null);
+    return document.execCommand('insertText', false, {json.dumps(query)});
+}})()
+"""))
+        if not inserted:
+            return False
+
+        await asyncio.sleep(0.08)
+        verified = bool(await self.evaluate_js(f"""
+(() => {{
+    const expected = {json.dumps(query.strip()[:40])};
+    return Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some(el => {{
+        const val = (el.value ?? el.innerText ?? el.textContent ?? '').trim();
+        return val.length > 0 && (!expected || val.includes(expected));
+    }});
+}})()
+"""))
+        if not verified:
+            debug.log("CDP: prompt text did not appear in composer after insertion")
+            return False
+
+        send_selectors = [
+            '[data-testid="submit-button"]',
+            '[data-testid="send-button"]',
+            '[data-testid="chat-submit"]',
+            '[data-testid*="submit" i]',
+            '[data-testid*="send" i]',
+            '[data-send-label="Send message"]',
+            '[class^="MessageInput__Submit--"]',
+            '#send-message-button',
+            '.send-button-container',
+            '.send-button',
+            'button[type="submit"]',
+            '[aria-label*="Send message" i]',
+            '[aria-label*="Отправить сообщение" i]',
+            '[aria-label*="Отправить запрос" i]',
+            '[aria-label*="Отправить" i]',
+            '[aria-label*="Nachricht senden" i]',
+            '[aria-label*="Senden" i]',
+            '[aria-label*="Send" i]',
+            '[aria-label*="Submit" i]',
+            '[title*="Отправить" i]',
+            '[title*="Send" i]',
+            '[title*="Submit" i]',
+        ]
+        find_send_js = f"""
+(() => {{
+    const selectors = {json.dumps(send_selectors)};
+    const blockedWords = ['feedback', 'отзыв', 'attach', 'прикреп', 'upload', 'загруз', 'voice', 'микрофон', 'голос', 'dictat', 'диктов', 'cancel', 'отмен', 'stop', 'останов', 'share', 'подел'];
+    for (const selector of selectors) {{
+        for (const btn of document.querySelectorAll(selector)) {{
+            if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+            const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '') + ' ' + (btn.textContent || '')).toLowerCase();
+            if (blockedWords.some(w => label.includes(w))) continue;
+            const rect = btn.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            const bx = Math.round(rect.left + rect.width / 2);
+            const by = Math.round(rect.top + rect.height / 2);
+            const topEl = document.elementFromPoint(bx, by);
+            if (!topEl || (topEl !== btn && !btn.contains(topEl))) continue;
+            return {{ selector, x: bx, y: by, label: (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').slice(0, 60) }};
+        }}
+    }}
+    return null;
+}})()
+"""
+        send_target = None
+        for _ in range(10):
+            try:
+                send_target = await self.evaluate_js(find_send_js)
+            except Exception:
+                break
+            if isinstance(send_target, dict):
+                break
+            await asyncio.sleep(0.15)
+
+        if isinstance(send_target, dict):
+            try:
+                sx, sy = int(send_target["x"]), int(send_target["y"])
+                await self.call("Input.dispatchMouseEvent", type="mouseMoved", x=sx, y=sy)
+                await self.call("Input.dispatchMouseEvent", type="mousePressed", x=sx, y=sy, button="left", clickCount=1)
+                await self.call("Input.dispatchMouseEvent", type="mouseReleased", x=sx, y=sy, button="left", clickCount=1)
+                debug.log(f"CDP: submitted prompt via {send_target.get('selector')}")
                 return True
+            except Exception as e:
+                debug.error("Failed to click send button:", e)
+
+        try:
+            key_params = {
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            }
+            await self.call("Input.dispatchKeyEvent", type="keyDown", text="\r", **key_params)
+            await self.call("Input.dispatchKeyEvent", type="keyUp", **key_params)
+            return True
         except Exception as e:
-            debug.error("Failed to click accept button:", e)
-        return False
+            debug.error("Failed to submit with Enter key:", e)
+            return False
 
     async def bypass_turnstile(self) -> None:
         """Execute a sequence of anti-detect actions to bypass Cloudflare Turnstile."""
