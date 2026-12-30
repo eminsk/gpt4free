@@ -246,24 +246,23 @@ class _CopilotBrowser(AsyncGeneratorProvider, ProviderModelMixin):
     needs_auth = True
     use_stream_timeout = False
 
-    default_model = "Copilot"
-    # Consumer Copilot modes, not API model ids: Microsoft named
-    # GPT-5 for Smart mode, but gpt-5 shut down in the API on
-    # 2026-12-11 and no replacement model is confirmed for the
-    # consumer surface, so the mode is advertised as plain "Smart"
-    # and dead/current GPT names resolve to it.
-    models = [default_model, "Quick Response", "Think Deeper", "Smart", "Study"]
+    default_model = "Auto"
+    # Verified consumer Copilot modes exposed by copilot.com/home's selector.
+    models = [default_model, "Quick Response", "Think Deeper"]
     model_aliases = {
+        "Copilot": default_model,
+        "copilot": default_model,
+        "auto": default_model,
         "o1": "Think Deeper",
         "o3": "Think Deeper",
         "o3-mini": "Think Deeper",
         "gpt-4": default_model,
         "gpt-4o": default_model,
-        "gpt-5": "Smart",
-        "gpt-6.2-sol": "Smart",
-        "Smart (GPT-5)": "Smart",
+        "gpt-5": default_model,
+        "gpt-6.2-sol": default_model,
+        "Smart": default_model,
+        "Smart (GPT-5)": default_model,
         "quick": "Quick Response",
-        "study": "Study",
     }
 
     @classmethod
